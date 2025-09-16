@@ -1,85 +1,164 @@
-import { defineNuxtModule, addTypeTemplate, findPath, logger } from '@nuxt/kit';
-import openapiTS, { astToString } from 'openapi-typescript';
-import { isUri } from './utils/validate-url';
+import {
+   defineNuxtModule,
+   addTypeTemplate,
+   useLogger,
+   createResolver,
+   findPath,
+   extendViteConfig,
+   addPlugin,
+   addImports,
+   addServerImports,
+} from '@nuxt/kit';
+import { defu } from 'defu';
+import { generateOpenapiTS } from './generate';
+import type { OpenAPITSOptions } from 'openapi-typescript';
+import type { ClientOptions as OpenAPIFetchOptions } from 'openapi-fetch';
+import { fileURLToPath } from 'node:url';
+
+interface ClientOptions
+   extends Pick<OpenAPIFetchOptions, 'baseUrl' | 'headers' | 'requestInitExt'>,
+      Omit<RequestInit, 'headers' | 'body' | 'cache' | 'window'> {}
 
 // Module options TypeScript interface definition
 export interface ModuleOptions {
-	schemaPath: string;
-	moduleName: string;
+   /**
+    * The path to the OpenAPI schema file. This can be a local path or a URL.
+    *
+    * @example './openapi/schema.json'
+    * @example 'https://example.com/openapi/schema.json'
+    *
+    * @default './openapi/schema.json'
+    */
+   schemaPath?: string;
+   /**
+    * Options for the openapi-fetch client
+    *
+    * @example { baseURL: 'https://myapi.dev/v1/' }
+    */
+   client?: ClientOptions | boolean;
+   /**
+    * Additional configuration options for openapi-typescript
+    */
+   openAPITSConfig?: OpenAPITSOptions;
 }
 
+const virtualModuleName = '#openapi-typescript/generated';
+
 export default defineNuxtModule<ModuleOptions>({
-	meta: {
-		name: 'nuxt-openapi-typescript',
-		configKey: 'openapiTypescript',
-	},
-	// Default configuration options of the Nuxt module
-	defaults: {
-		schemaPath: './openapi/schema.json',
-		moduleName: 'openapi-schema-generated',
-	},
-	async setup(options) {
-		let schemaPath: URL;
-		let localPath: string | null = null;
+   meta: {
+      name: 'nuxt-openapi-typescript',
+      configKey: 'openapiTS',
+      compatibility: {
+         nuxt: '>=3.0.0',
+      },
+   },
+   // Default configuration options of the Nuxt module
+   defaults: {
+      schemaPath: './openapi/schema.json',
+      client: false,
+   },
+   async setup(options, nuxt) {
+      const logger = useLogger('openapi-typescript');
 
-		try {
-			localPath = await findPath(options.schemaPath);
-		} catch {
-			localPath = null;
-		}
+      const moduleResolver = createResolver(import.meta.url);
+      const rootResolver = createResolver(nuxt.options.rootDir);
 
-		if (localPath) {
-			schemaPath = new URL(localPath);
-		} else if (isUri(options.schemaPath)) {
-			console.log(isUri(options.schemaPath));
+      const runtimeDir = fileURLToPath(new URL('./runtime', import.meta.url));
 
-			schemaPath = new URL(options.schemaPath);
-		} else {
-			logger.error(`Invalid schema path: ${options.schemaPath}`);
-			return;
-		}
+      // Set up configuration
+      nuxt.options.runtimeConfig = defu(nuxt.options.runtimeConfig, {
+         public: {
+            openapiTS: {
+               schemaPath: options.schemaPath,
+               client:
+                  typeof options.client === 'object' &&
+                  'apiBase' in options.client
+                     ? {
+                          apiBase: options.client?.apiBase,
+                       }
+                     : options.client,
+            },
+         },
+      });
 
-		try {
-			const ast = await openapiTS(schemaPath, {
-				pathParamsAsTypes: true,
-			});
+      const mergedPath = nuxt.options.runtimeConfig.public.openapiTS.schemaPath;
+      const mergedClient = nuxt.options.runtimeConfig.public.openapiTS.client;
 
-			const contents = astToString(ast, {});
+      const path =
+         (await findPath(rootResolver.resolve(mergedPath))) || mergedPath;
 
-			addTypeTemplate({
-				filename: 'types/openapi-schema.d.ts',
-				getContents: () => {
-					return `module '${options.moduleName}' {
-${contents
-	.split('\n')
-	.map(line => '  ' + line)
-	.join('\n')}
-  /* Manually added OpenAPI schema utils */
-  // Schema Obj
-  export type Schema<T extends keyof components['schemas']> = components['schemas'][T];
-  export type SchemaId<T extends keyof components['schemas']> =
-    Schema<T> extends { id?: infer I } ? NonNullable<I> : string;
-  // Path query params
-  export type QueryParams<P extends keyof paths, M extends keyof paths[P] = 'get'> = paths[P][M] extends {
-    parameters: infer P;
-  }
-    ? P extends { query?: infer Q }
-      ? Q extends undefined
-        ? { [key: string]: any }
-        : Q & { [key: string]: any }
-      : Record<string, any>
-    : Record<string, any>;
+      try {
+         const contents = await generateOpenapiTS(
+            path,
+            virtualModuleName,
+            options.openAPITSConfig
+         );
 
-  export {}
-}`;
-				},
-			});
+         addTypeTemplate(
+            {
+               filename: 'types/nuxt-openapi-typescript.d.ts',
+               getContents: () => contents,
+            },
+            { nitro: true, nuxt: true }
+         );
 
-			logger.success(`Successfully generated OpenAPI schema from ${options.schemaPath}`);
-		} catch (error) {
-			logger.error(`The provided file is not a valid OpenAPI v3 schema`);
-			console.error((error as Error)?.message);
-			return;
-		}
-	},
+         logger.success(
+            `Successfully generated OpenAPI schema from ${options.schemaPath}`
+         );
+
+         if (mergedClient) {
+            extendViteConfig(config => {
+               config.optimizeDeps ||= {};
+               config.optimizeDeps.exclude ||= [];
+               config.optimizeDeps.exclude.push('openapi-fetch');
+            });
+
+            addPlugin({
+               src: moduleResolver.resolve(runtimeDir, 'plugins', 'client'),
+            });
+
+            addImports([
+               {
+                  name: 'useOpenapiClient',
+                  from: moduleResolver.resolve(
+                     runtimeDir,
+                     'composables',
+                     'client'
+                  ),
+               },
+               {
+                  name: 'useOpenapiFetch',
+                  from: moduleResolver.resolve(
+                     runtimeDir,
+                     'composables',
+                     'fetch'
+                  ),
+               },
+            ]);
+
+            addServerImports([
+               {
+                  name: 'getOpenapiClient',
+                  from: moduleResolver.resolve(
+                     runtimeDir,
+                     'server',
+                     'utils',
+                     'client'
+                  ),
+               },
+            ]);
+         }
+      } catch {
+         logger.error(`The provided file is not a valid OpenAPI v3 schema`);
+      }
+   },
 });
+
+declare module '@nuxt/schema' {
+   interface PublicRuntimeConfig {
+      openapiTS: {
+         client?: Pick<ClientOptions, 'baseUrl'> | boolean;
+         schemaPath: string;
+      };
+   }
+}

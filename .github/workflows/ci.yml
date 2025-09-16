@@ -1,45 +1,49 @@
 name: ci
 
 on:
-  push:
-    branches:
-      - main
-  pull_request:
-    branches:
-      - main
+   push:
+      branches:
+         - main
+   pull_request:
+      branches:
+         - main
 
 jobs:
-  lint:
-    runs-on: ubuntu-latest
+   lint:
+      runs-on: ubuntu-latest
 
-    steps:
-      - uses: actions/checkout@v4
-      - run: corepack enable
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
+      steps:
+         - uses: actions/checkout@v4
 
-      - name: Install dependencies
-        run: npx nypm@latest i
+         - uses: actions/setup-node@v4
+           with:
+              node-version: 20
 
-      - name: Lint
-        run: npm run lint
+         - run: npm i -g --force corepack@latest && corepack enable
 
-  test:
-    runs-on: ubuntu-latest
+         - name: Install dependencies
+           run: npx nypm@latest i
 
-    steps:
-      - uses: actions/checkout@v4
-      - run: corepack enable
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
+         - name: Lint
+           run: npm run lint
 
-      - name: Install dependencies
-        run: npx nypm@latest i
+   test:
+      runs-on: ubuntu-latest
 
-      - name: Playground prepare
-        run: npm run dev:prepare
+      steps:
+         - uses: actions/checkout@v4
 
-      - name: Test
-        run: npm run test
+         - uses: actions/setup-node@v4
+           with:
+              node-version: 20
+
+         - run: npm i -g --force corepack@latest && corepack enable
+
+         - name: Install dependencies
+           run: npx nypm@latest i
+
+         - name: Playground prepare
+           run: npm run dev:prepare
+
+         - name: Test
+           run: npm run test
